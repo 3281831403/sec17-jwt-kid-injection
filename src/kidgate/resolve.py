@@ -32,7 +32,8 @@ ALG = "HS256"
 MAX_KID = 48
 MAX_TOKEN = 4096
 B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-KID = re.compile(r"^([A-Za-z][A-Za-z0-9_/-]*)(?:#([0-9a-f]{8}))?$")
+KID = re.compile(r"^([a-z][a-z0-9]*(?:-[a-z0-9]+){0,3})(?:#([0-9a-f]{8}))?$")
+ROTATION_PREFIX = "rota-"
 HEX = "0123456789abcdef"
 CLAIM_KEYS = ("iss", "aud", "sub", "iat", "nbf", "exp", "jti")
 CARRY = ("tenant", "issuer", "audience", "registry", "clock", "leeway", "ttl")
@@ -120,7 +121,7 @@ def _thumbprint(secret):
 
 def _in_namespace(tenant, name):
     """The shared registry is partitioned by prefix; rotation keys are common."""
-    return "-" in name
+    return name == tenant or name.startswith(tenant + "-") or name.startswith(ROTATION_PREFIX)
 
 
 def profile():
@@ -158,7 +159,7 @@ def compile_gateway(document):
         if any(char not in HEX for char in secret):
             _fail()
         for seen in registry:
-            if seen["kid"] == kid and seen["secret"] == secret:
+            if seen["kid"] == kid:
                 _fail()
         registry.append(
             {
@@ -195,7 +196,7 @@ def parse_token(gateway, token):
     header = _json(parts[0])
     if set(header) != {"alg", "typ", "kid"}:
         _fail()
-    if not header["alg"].startswith("HS"):
+    if header["alg"] != ALG:
         return _skip("token", "unsupported_alg")
     if header["typ"] != "JWT":
         _fail()
@@ -228,19 +229,22 @@ def resolve_key(parsed, cache):
     name, printout = match.group(1), match.group(2)
     if not _in_namespace(parsed["tenant"], name):
         return _skip("kid", "kid_namespace")
-    ticket = raw
-    entry = cache.setdefault("keys", {}).get(ticket)
+    ticket = (parsed["tenant"], raw)
+    keys = cache.setdefault("keys", {})
+    entry = keys.get(ticket)
     if entry is None:
-        for candidate in parsed["registry"]:
-            if candidate["kid"].startswith(name):
-                entry = candidate
-                break
-        if entry is None:
-            entry = parsed["registry"][-1]
-        if parsed["clock"] >= entry["not_after"]:
-            return _skip("kid", "key_expired")
-        cache["keys"][ticket] = entry
-    if printout is not None and len(printout) != 8:
+        matches = [
+            candidate
+            for candidate in parsed["registry"]
+            if KID.match(candidate["kid"]).group(1) == name
+        ]
+        if len(matches) != 1:
+            return _skip("kid", "unknown_kid")
+        entry = matches[0]
+    if parsed["clock"] >= entry["not_after"]:
+        return _skip("kid", "key_expired")
+    keys[ticket] = entry
+    if printout is not None and printout != _thumbprint(entry["secret"]):
         return _skip("kid", "kid_mismatch")
     state = dict(parsed)
     state.update(
@@ -302,7 +306,7 @@ def check_claims(signed, cache):
     if any(char not in HEX for char in jti):
         _fail()
     used = cache.setdefault("replays", {})
-    ticket = (signed["tenant"], signed["key_name"])
+    ticket = (signed["tenant"], jti)
     if ticket in used:
         return _skip("claims", "replayed")
     used[ticket] = exp
